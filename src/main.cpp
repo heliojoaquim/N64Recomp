@@ -1663,7 +1663,11 @@ static void verify_generated_recomp_symbols(const N64Recomp::Config& config) {
     std::error_code dir_ec;
     fs::directory_iterator it{ config.output_func_path, dir_ec };
     if (dir_ec) {
-        return;  // single-file output or no directory: nothing to scan
+        // Fail closed: a directory that cannot be scanned means the check did
+        // not run, and an undefined <name>_recomp would surface at link time.
+        fmt::print(stderr, "[self-check] cannot scan %s: %s\n",
+                   config.output_func_path.string().c_str(), dir_ec.message().c_str());
+        std::exit(EXIT_FAILURE);
     }
     const std::regex def_re(R"(\bvoid\s+([A-Za-z_][A-Za-z0-9_]*)\s*\()");
     const std::regex call_re(R"(\b([A-Za-z_][A-Za-z0-9_]*_recomp)\s*\()");
