@@ -834,9 +834,21 @@ bool process_instruction(GeneratorType& generator, const N64Recomp::Context& con
                         if (indent) fmt::print(output_file, "    ");
                         fmt::print(output_file, "    recomp_unhandled_call(rdram, ctx, 0x{:08X}u, 0x{:08X}u);\n", instr_vram, target_func_vram);
                         return true;
-                    case JalResolutionResult::Match:
-                        jal_target_name = context.functions[matched_func_index].name;
+                    case JalResolutionResult::Match: {
+                        const N64Recomp::Function& jal_target = context.functions[matched_func_index];
+                        // Reimplemented/ignored symbols (symbol_lists.cpp: the
+                        // exceptasm set, handle_CpU, ...) are renamed
+                        // <name>_recomp, flagged ignored and never emitted, and
+                        // nothing defines them, so a by-name call cannot link.
+                        // Resolve through the function table instead.
+                        if (jal_target.ignored || jal_target.reimplemented) {
+                            call_by_lookup = true;
+                        }
+                        else {
+                            jal_target_name = jal_target.name;
+                        }
                         break;
+                    }
                     case JalResolutionResult::CreateStatic:
                         // Create a static function add it to the static function list for this section.
                         jal_target_name = fmt::format("static_{}_{:08X}", static_section_index, target_func_vram);
@@ -926,7 +938,19 @@ bool process_instruction(GeneratorType& generator, const N64Recomp::Context& con
                     branch_target,
                     resolution_name);
                 if (branch_result == JalResolutionResult::Match) {
-                    if (!emit_tailcall_by_function(context.functions[matched_func_index].name, branch_target)) {
+                    const N64Recomp::Function& tail_target = context.functions[matched_func_index];
+                    // A reimplemented/ignored function has no body and is not
+                    // declared in funcs.h (symbol_lists.cpp entries are renamed
+                    // <name>_recomp and skipped), so naming it here produced
+                    // "use of undeclared identifier" in the generated C.
+                    // Resolve through the function table instead, exactly as the
+                    // ambiguous case does.
+                    if (tail_target.ignored || tail_target.reimplemented) {
+                        if (!emit_tailcall_by_address(branch_target)) {
+                            return false;
+                        }
+                    }
+                    else if (!emit_tailcall_by_function(tail_target.name, branch_target)) {
                         return false;
                     }
                 }
@@ -1618,6 +1642,12 @@ bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context&
                 branch_labels.insert(jtbl_entry);
             }
         }
+        // Kept at the upstream caps: raising them (tried in this phase) enables
+        // the local-tailcall path for fragment-sized functions, which emits
+        // recomp_request_tailcall_func_target(ctx, <reimplemented>_recomp, ...)
+        // for symbols funcs.h does not declare -> build breakage, for no size
+        // gain (the interior-entry dedup in register_static_interior_dispatch_
+        // aliases already removes the duplicate bodies).
         constexpr size_t max_static_local_tailcall_function_size = 0x2000;
         constexpr size_t max_static_local_tailcall_labels = 256;
         if (func.section_index < static_funcs_out.size() &&

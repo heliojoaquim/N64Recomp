@@ -6,6 +6,9 @@
 #include <optional>
 #include <exception>
 #include <sstream>
+#include <regex>
+#include <fstream>
+#include <iterator>
 
 #include "rabbitizer.hpp"
 #include "fmt/format.h"
@@ -1405,6 +1408,91 @@ static void register_interior_dispatch_aliases(N64Recomp::Context& context) {
     }
 }
 
+// Seeded static entry points that fall INSIDE a known function used to be
+// emitted as a full copy of that function's body, one copy per entry. Measured
+// on Stadium: 2,000 static entries in the 40 biggest generated files collapsed
+// to 44 distinct bodies (45x duplication), which is what pushed the recompiled
+// x86 .text past 380 MB and made the PS4 kernel refuse the image
+// (SYSTEM_IMAGE_ALLOC_ERROR). 93% of the generated C came from those copies.
+//
+// They are the same situation register_interior_dispatch_aliases handles for the
+// branch-and-link idiom: the entry is interior, so the enclosing function is the
+// whole body and the entry is one of its labels. Register them as resumable
+// dispatch entries before the emission pass so the enclosing function is written
+// once with its `switch (ctx->dispatch_entry_target) { case X: goto L_X; }`
+// prologue, and `static_<section>_<X>` becomes the seven-line wrapper emitted in
+// dispatch_aliases.c. The runtime path is the existing one (overlays.cpp sets
+// ctx->dispatch_entry_target on a func_map hit and calls the parent).
+//
+// Entries that are a real function start keep their thin alias in the static
+// emission loop; entries outside every known function keep the
+// discover_function_bounds path there.
+static void register_static_interior_dispatch_aliases(
+    N64Recomp::Context& context,
+    std::span<std::vector<uint32_t>> static_funcs_by_section) {
+    size_t added = 0;
+
+    std::set<std::pair<uint16_t, uint32_t>> existing_aliases;
+    for (const auto& alias : context.dispatch_aliases) {
+        existing_aliases.emplace(alias.section_index, alias.vram);
+    }
+
+    for (size_t section_index = 0; section_index < static_funcs_by_section.size(); section_index++) {
+        if (section_index >= context.sections.size()) {
+            break;
+        }
+        for (uint32_t static_vram : static_funcs_by_section[section_index]) {
+            // Real function start: the static loop emits a 3-line alias there.
+            if (find_exact_function_in_section(context, static_vram, section_index) != (size_t)-1) {
+                continue;
+            }
+
+            const size_t containing_index =
+                find_containing_function_in_section(context, static_vram, section_index);
+            if (containing_index == (size_t)-1) {
+                continue;  // outside every known function: discover bounds as before
+            }
+
+            N64Recomp::Function& parent = context.functions[containing_index];
+            if (parent.words.empty() || parent.ignored || parent.reimplemented || parent.entry_vram != parent.vram) {
+                continue;
+            }
+            const uint32_t parent_end = parent.vram + uint32_t(parent.words.size() * sizeof(uint32_t));
+            if (static_vram <= parent.vram || static_vram >= parent_end) {
+                continue;
+            }
+
+            parent.dispatch_entry_vrams.insert(static_vram);
+
+            if (!existing_aliases.emplace(static_cast<uint16_t>(section_index), static_vram).second) {
+                continue;
+            }
+
+            N64Recomp::DispatchAlias alias{};
+            alias.section_index = static_cast<uint16_t>(section_index);
+            alias.vram = static_vram;
+            alias.rom = parent.rom + (static_vram - parent.vram);
+            // Same symbol name the call sites use for a seeded static entry.
+            alias.name = fmt::format("static_{}_{:08X}", section_index, static_vram);
+            alias.target_function_index = containing_index;
+            const size_t alias_index = context.dispatch_aliases.size();
+            context.dispatch_aliases.emplace_back(std::move(alias));
+            if (section_index >= context.section_dispatch_aliases.size()) {
+                context.section_dispatch_aliases.resize(section_index + 1);
+            }
+            context.section_dispatch_aliases[section_index].push_back(alias_index);
+            added++;
+        }
+    }
+
+    if (added != 0) {
+        fmt::print(
+            "[Info] Registered {} seeded static interior dispatch alias{} "
+            "(deduplicates re-emitted function bodies)\n",
+            added, added == 1 ? "" : "es");
+    }
+}
+
 bool recompile_single_function(const N64Recomp::Context& context, size_t func_index, const std::string& recomp_include, const std::filesystem::path& output_path, std::span<std::vector<uint32_t>> static_funcs_out) {
     // Generate into a sibling ".tmp" file first; we only promote it to the
     // real name below once the contents are known to differ.
@@ -1561,6 +1649,61 @@ static std::vector<uint8_t> read_file(const std::filesystem::path& path) {
     }
 
     return ret;
+}
+
+// Self-check: every <name>_recomp call in the generated C must have a
+// definition there too. Reimplemented/ignored functions (symbol_lists.cpp) are
+// renamed <name>_recomp, marked ignored and never emitted; a by-name call to one
+// of them therefore fails at LINK time with "undefined symbol", far from the
+// cause. Fail generation instead, listing what is missing.
+static void verify_generated_recomp_symbols(const N64Recomp::Config& config) {
+    namespace fs = std::filesystem;
+    std::set<std::string> defined;
+    std::set<std::string> referenced;
+    std::error_code dir_ec;
+    fs::directory_iterator it{ config.output_func_path, dir_ec };
+    if (dir_ec) {
+        return;  // single-file output or no directory: nothing to scan
+    }
+    const std::regex def_re(R"(\bvoid\s+([A-Za-z_][A-Za-z0-9_]*)\s*\()");
+    const std::regex call_re(R"(\b([A-Za-z_][A-Za-z0-9_]*_recomp)\s*\()");
+    for (const auto& entry : it) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".c") {
+            continue;
+        }
+        std::ifstream in{ entry.path(), std::ios::binary };
+        if (!in) {
+            continue;
+        }
+        std::string content{ std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>() };
+        for (auto m = std::sregex_iterator(content.begin(), content.end(), def_re);
+             m != std::sregex_iterator(); ++m) {
+            defined.insert((*m)[1].str());
+        }
+        for (auto m = std::sregex_iterator(content.begin(), content.end(), call_re);
+             m != std::sregex_iterator(); ++m) {
+            referenced.insert((*m)[1].str());
+        }
+    }
+
+    std::string missing;
+    size_t missing_count = 0;
+    for (const auto& name : referenced) {
+        if (!defined.contains(name)) {
+            if (!missing.empty()) {
+                missing += ", ";
+            }
+            missing += name;
+            missing_count++;
+        }
+    }
+    if (missing_count != 0) {
+        fmt::print(stderr,
+            "Generated code calls {} symbol(s) that are never defined "
+            "(reimplemented/ignored functions must not be called by name): {}\n",
+            missing_count, missing);
+        std::exit(EXIT_FAILURE);
+    }
 }
 
 int main(int argc, char** argv) {
@@ -2132,7 +2275,28 @@ int main(int argc, char** argv) {
     // PC-arithmetic idiom) as resumable dispatch entries before recompilation, so
     // each enclosing function emits its dispatch switch and a func_map alias is
     // available for the fast entry path.
+    // Dry analysis pass: recompilation discovers further static entry points
+    // while translating (jump-table entries and branch targets). They must be
+    // known BEFORE any function body is written, otherwise the enclosing
+    // function's dispatch switch cannot cover them and each entry needs its own
+    // copy of the body - the 45x blow-up. Translating once into a discarded
+    // stream populates static_funcs_by_section without emitting anything; the
+    // real pass below then sees the complete entry set.
+    {
+        std::ostringstream dry_sink;
+        for (size_t dry_index = 0; dry_index < context.functions.size(); dry_index++) {
+            N64Recomp::recompile_function(context, dry_index, dry_sink, static_funcs_by_section, false);
+            dry_sink.str({});
+            dry_sink.clear();
+        }
+    }
+
     register_interior_dispatch_aliases(context);
+
+    // Seeded static entry points that land inside a known function: register
+    // them as dispatch entries so the enclosing body is emitted once instead of
+    // once per entry (see register_static_interior_dispatch_aliases).
+    register_static_interior_dispatch_aliases(context, static_funcs_by_section);
 
     std::vector<size_t> export_function_indices{};
 
@@ -2236,10 +2400,17 @@ int main(int argc, char** argv) {
         exit_failure("Strict mode validation failed!\n");
     }
 
+    // (section, vram) pairs already registered as interior dispatch aliases by
+    // register_static_interior_dispatch_aliases. The static loop below must not
+    // re-emit a body copy for these: the alias is the whole entry.
+    std::set<std::pair<uint16_t, uint32_t>> static_dispatch_entries;
+    for (const auto& alias : context.dispatch_aliases) {
+        static_dispatch_entries.emplace(alias.section_index, alias.vram);
+    }
+
     for (size_t section_index = 0; section_index < context.sections.size(); section_index++) {
         auto& section = context.sections[section_index];
-        auto& section_funcs = section.function_addrs;
-        const uint32_t section_encoded_vram =
+        auto& section_funcs = section.function_addrs;        const uint32_t section_encoded_vram =
             infer_section_encoded_vram_base(context, section_index);
         auto section_base_for_vram = [&](uint32_t vram) {
             if (vram >= section_encoded_vram &&
@@ -2303,6 +2474,21 @@ int main(int argc, char** argv) {
 
             if (containing_func_index != (size_t)-1) {
                 const auto& containing_func = context.functions[containing_func_index];
+                // Interior entry already registered as a dispatch alias (see
+                // register_static_interior_dispatch_aliases): the enclosing
+                // function is emitted once with `case X: goto L_X;` and
+                // dispatch_aliases.c defines `static_<s>_<X>` as a wrapper.
+                // Re-emitting the whole body here is what multiplied the
+                // generated code (measured: 2000 entries -> 44 bodies, 45x).
+                //
+                // Check the registered set, not containing_func: by the time
+                // this loop runs, static functions appended for earlier entries
+                // also "contain" this address and
+                // find_containing_function_in_section returns them first.
+                if (static_dispatch_entries.contains(
+                        { static_cast<uint16_t>(section_index), static_func_addr })) {
+                    continue;
+                }
                 code_func_start = containing_func.vram;
                 code_rom_addr = containing_func.rom;
                 cur_func_end = containing_func.vram + uint32_t(containing_func.words.size() * sizeof(containing_func.words[0]));
@@ -2734,6 +2920,8 @@ int main(int argc, char** argv) {
         std::ofstream output_binary{config.output_binary_path, std::ios::binary};
         output_binary.write(reinterpret_cast<const char*>(context.rom.data()), context.rom.size());
     }
+
+    verify_generated_recomp_symbols(config);
 
     return 0;
 }
